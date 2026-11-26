@@ -5,6 +5,7 @@ import gc
 import json
 import time
 import glob
+import queue
 import ctypes
 import threading
 import tkinter as tk
@@ -56,6 +57,18 @@ CODE_TO_MODEL = {v: k for k, v in MODEL_CONFIG.items()}
 DEFAULT_PASSWORD = "123456"
 MAX_ITEMS_PER_BOX = 10
 MAX_BOXES_PER_PALLET = 12
+
+# ==========================================
+# 2-1. 촬영 화질 개선 및 JPG 저장 설정
+# ==========================================
+CAM_TARGET_WIDTH = 1920       # 원본 해상도 (현장 PC 사양 부족 시 1280으로 조정)
+CAM_TARGET_HEIGHT = 1080      # 원본 해상도 (현장 PC 사양 부족 시 720으로 조정)
+DENOISE_STRENGTH = 3.0        # NLM 노이즈 제거 강도
+TEMPLATE_WINDOW_SIZE = 7      # NLM 패치 크기
+SEARCH_WINDOW_SIZE = 15       # NLM 탐색 범위 (대기열 밀림 방지 최적화)
+UNSHARP_SIGMA = 1.5           # 선명화 블러 반경
+UNSHARP_AMOUNT = 1.5          # 선명화 강도 (1.5 / -0.5)
+JPEG_QUALITY = 92             # JPG 압축 품질 (화질·용량 균형)
 
 def get_base_dir():
     if getattr(sys, 'frozen', False):
@@ -208,7 +221,7 @@ LANG_PACK = {
         "ng_group_msg": "[Grouping NG: Item qty and Label packed qty mismatch]\n\nLabel QR Specified Qty: {expected}\nCurrent Scanned Item Qty: {current}\n\nQuantities do not match. Cannot proceed grouping.\nEnter 6-digit admin password to unlock.",
         "ng_limit_title": "⚠️ NG - Label QR Missing",
         "ng_limit_msg": "[NG Occurred: Label QR Missing]\n\nAll {max_cnt} items have already been scanned.\nThe 11th item will not be recorded.\nScan Label QR first to complete box grouping.\n\nEnter 6-digit admin password to unlock.",
-        "ng_mgr_err_title": "⚠️️ NG - Manager Mode Error",
+        "ng_mgr_err_title": "⚠ NG - Manager Mode Error",
         "ng_mgr_err_msg": "[NG: New barcodes must be scanned in general mode]\n\nScanned Barcode: {code}\nOnly already registered barcodes can be re-entered in duplicate rescan mode.\n\nEnter 6-digit admin password to unlock.",
         "ng_dup_title": "🚫 QR NG - Duplicate Barcode Detected",
         "ng_dup_msg": "[QR NG Occurred: Already scanned barcode]\n\nScanned Barcode: {code}\nThis item and connected box header have been changed to NG.\n\nEnter 6-digit admin password to unlock.",
@@ -307,7 +320,7 @@ class QRScanStationApp:
 
         self.is_manager_mode = False
         self.is_rework_mode = False
-        self.pallet_qr_feature_enabled = True  
+        self.pallet_qr_feature_enabled = True
 
         self.cap = None
         self.current_webcam_frame = None
@@ -342,6 +355,10 @@ class QRScanStationApp:
         self.setup_ui()
         self.setup_global_key_listener()
         self.on_model_changed()
+
+        self.save_queue = queue.Queue()
+        self.save_worker_running = True
+        self.start_photo_save_worker()
 
         self.start_usb_webcam_stream()
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -393,10 +410,19 @@ class QRScanStationApp:
                 try:
                     cap = cv2.VideoCapture(idx, api_backend)
                     if cap.isOpened():
+                        # MJPG 코덱 우선 지정으로 고해상도 프레임 드랍 방지
+                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAM_TARGET_WIDTH)
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAM_TARGET_HEIGHT)
                         ret, test_frame = cap.read()
-                        if ret and test_frame is not None and test_frame.size > 0:
+
+                        # FHD 미지원 웹캠인 경우 HD(720p)로 안전 폴백
+                        if not (ret and test_frame is not None and test_frame.size > 0):
                             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
                             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+                            ret, test_frame = cap.read()
+
+                        if ret and test_frame is not None and test_frame.size > 0:
                             self.cam_index_used = idx
                             return cap
                         cap.release()
@@ -516,40 +542,87 @@ class QRScanStationApp:
 
         self.root.after(33, self.update_camera_canvas)
 
-    # [수정: 한글/특수문자 경로 지원 및 메인 스레드 프레임 즉시 복사 확보]
+    def enhance_captured_frame(self, img_frame):
+        """촬영본 전용 후처리: 경량 NLM 노이즈 제거 + Unsharp Masking 선명화"""
+        denoised = cv2.fastNlMeansDenoisingColored(
+            img_frame,
+            None,
+            h=DENOISE_STRENGTH,
+            hColor=DENOISE_STRENGTH,
+            templateWindowSize=TEMPLATE_WINDOW_SIZE,
+            searchWindowSize=SEARCH_WINDOW_SIZE
+        )
+        gaussian = cv2.GaussianBlur(denoised, (0, 0), UNSHARP_SIGMA)
+        sharpened = cv2.addWeighted(
+            denoised, UNSHARP_AMOUNT,
+            gaussian, -(UNSHARP_AMOUNT - 1.0),
+            0
+        )
+        return sharpened
+
+    def start_photo_save_worker(self):
+        """전용 백그라운드 저장 워커 (현장 스캔 및 라이브 뷰 끊김 방지)"""
+        def _worker():
+            while self.save_worker_running or not self.save_queue.empty():
+                try:
+                    task = self.save_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+
+                if task is None:
+                    self.save_queue.task_done()
+                    break
+
+                img_frame, label_str, capture_dt = task
+                try:
+                    yy_mm = capture_dt.strftime("%y.%m")
+                    today_str = capture_dt.strftime("%Y-%m-%d")
+                    target_save_dir = os.path.join(CAPTURE_BASE_DIR, f"{yy_mm} captures", today_str)
+                    os.makedirs(target_save_dir, exist_ok=True)
+
+                    safe_label_name = sanitize_filename(label_str)
+                    if not safe_label_name:
+                        safe_label_name = f"LABEL_{capture_dt.strftime('%H%M%S')}"
+
+                    photo_path = os.path.join(target_save_dir, f"{safe_label_name}.jpg")
+
+                    enhanced_frame = self.enhance_captured_frame(img_frame)
+
+                    is_success, buffer = cv2.imencode(
+                        ".jpg",
+                        enhanced_frame,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
+                    )
+                    if is_success:
+                        with open(photo_path, "wb") as f:
+                            f.write(buffer)
+                except Exception:
+                    pass
+                finally:
+                    self.save_queue.task_done()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def capture_webcam_photo(self, label_code):
+        """촬영 프레임만 즉시 복사해 비동기 대기열에 등록 (메인 스레드 지연 없음)"""
         if not CV_AVAILABLE or self.current_webcam_frame is None or not self.is_camera_ready:
             return
 
         frame_to_save = self.current_webcam_frame.copy()
-        curr_model = self.current_model.get()
-        now = datetime.now()
-        yy_mm = now.strftime("%y.%m")
-        today_str = now.strftime("%Y-%m-%d")
-
-        def _save_task(img_frame, model_str, label_str):
-            try:
-                target_save_dir = os.path.join(CAPTURE_BASE_DIR, f"{yy_mm} captures", today_str)
-                os.makedirs(target_save_dir, exist_ok=True)
-
-                safe_label_name = sanitize_filename(label_str)
-                if not safe_label_name:
-                    safe_label_name = f"LABEL_{now.strftime('%H%M%S')}"
-
-                photo_path = os.path.join(target_save_dir, f"{safe_label_name}.jpg")
-
-                is_success, buffer = cv2.imencode(".jpg", img_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-                if is_success:
-                    with open(photo_path, "wb") as f:
-                        f.write(buffer)
-            except Exception as e:
-                pass
-
-        threading.Thread(target=_save_task, args=(frame_to_save, curr_model, label_code), daemon=True).start()
+        capture_dt = datetime.now()
+        self.save_queue.put((frame_to_save, label_code, capture_dt))
 
     def on_closing(self):
         self.stop_looping_ng_alarm()
         self.cam_thread_running = False
+        self.save_worker_running = False
+        try:
+            self.save_queue.put(None)
+            deadline = time.time() + 2.0
+            while not self.save_queue.empty() and time.time() < deadline:
+                time.sleep(0.05)
+        except Exception:
+            pass
         if self.cap and self.cap.isOpened():
             self.cap.release()
         self.root.destroy()
@@ -572,7 +645,7 @@ class QRScanStationApp:
 
         self.center_popup(win, 360, 200)
 
-        tk.Label(win, text="관리자 권한 확인\n비밀번호 6자리를 입력하세요.", 
+        tk.Label(win, text="관리자 권한 확인\n비밀번호 6자리를 입력하세요.",
                  font=("맑은 고딕", 10, "bold"), fg=TEXT_COLOR, bg=BG_PANEL).pack(pady=(15, 8))
 
         pw_entry = tk.Entry(win, show="*", font=("Arial", 14), justify="center", bg=BG_INPUT, fg="#ffffff")
@@ -673,7 +746,7 @@ class QRScanStationApp:
 
         self.center_popup(win, 360, 200)
 
-        tk.Label(win, text="MANAGER MODE\n관리자 비밀번호 6자리를 입력하세요.", 
+        tk.Label(win, text="MANAGER MODE\n관리자 비밀번호 6자리를 입력하세요.",
                  font=("맑은 고딕", 10, "bold"), fg=TEXT_COLOR, bg=BG_PANEL).pack(pady=(15, 8))
 
         pw_entry = tk.Entry(win, show="*", font=("Arial", 14), justify="center", bg=BG_INPUT, fg="#ffffff")
@@ -724,7 +797,7 @@ class QRScanStationApp:
             self.is_manager_mode = False
             self.btn_manager.config(bg="#d97706", fg="#ffffff", text=self.t("manager_btn_rework"))
             dialog.destroy()
-            messagebox.showinfo("RE-WORK 모드 활성화", 
+            messagebox.showinfo("RE-WORK 모드 활성화",
                                 "🛠 RE-WORK 모드가 활성화되었습니다.\n\n"
                                 "1. Pallet QR 스캔 (기존 등록 파렛트 허용)\n"
                                 "2. 반송 제품 DMC 코드들 스캔 (수량 자유)\n"
@@ -805,12 +878,12 @@ class QRScanStationApp:
                   background=[("selected", BG_PANEL)],
                   foreground=[("selected", "#ffffff")])
 
-        style.configure("Dark.TCombobox", 
-                        fieldbackground=BG_INPUT, 
-                        background="#303642", 
-                        foreground="#ffffff", 
+        style.configure("Dark.TCombobox",
+                        fieldbackground=BG_INPUT,
+                        background="#303642",
+                        foreground="#ffffff",
                         arrowcolor="#ffffff",
-                        darkcolor=BG_INPUT, 
+                        darkcolor=BG_INPUT,
                         lightcolor=BG_INPUT)
 
         style.configure("Dark.Treeview",
@@ -834,15 +907,15 @@ class QRScanStationApp:
         header_frame = tk.Frame(self.root, bg=BG_MAIN, height=45)
         header_frame.pack(fill=tk.X, padx=20, pady=(10, 4))
 
-        tk.Label(header_frame, text="Aluko_Front_QR Reader", font=("Arial", 12, "bold"), 
+        tk.Label(header_frame, text="Aluko_Front_QR Reader", font=("Arial", 12, "bold"),
                  fg=TEXT_COLOR, bg=BG_MAIN).pack(side=tk.LEFT, padx=(0, 15))
 
         self.model_combo = ttk.Combobox(
-            header_frame, 
-            textvariable=self.current_model, 
-            values=list(MODEL_CONFIG.keys()), 
-            state="readonly", 
-            font=("맑은 고딕", 10, "bold"), 
+            header_frame,
+            textvariable=self.current_model,
+            values=list(MODEL_CONFIG.keys()),
+            state="readonly",
+            font=("맑은 고딕", 10, "bold"),
             width=13,
             style="Dark.TCombobox"
         )
@@ -902,7 +975,7 @@ class QRScanStationApp:
         left_panel.pack_propagate(False)
 
         self.lbl_model_info = tk.Label(
-            left_panel, text="", 
+            left_panel, text="",
             font=("맑은 고딕", 11, "bold"), fg=ACCENT_YELLOW, bg=BG_PANEL, justify=tk.LEFT
         )
         self.lbl_model_info.pack(anchor="w", padx=20, pady=(10, 4))
@@ -1390,7 +1463,7 @@ class QRScanStationApp:
         self.lbl_model_info.config(text=f"{self.t('model_label')} {model}\n{self.t('code_label')} {target_code}")
         self.lbl_right_header.config(text=self.t("record_header", model=model))
         self.lbl_grouping_header.config(text=self.t("grouping_header", model=model))
-        
+
         self.pending_items.clear()
         self.pending_tree_ids.clear()
         self.lbl_pending_status.config(text=self.t("pending_status", count=0))
@@ -1529,7 +1602,7 @@ class QRScanStationApp:
                             elif "Pallet" in str(r[4]):
                                 tag = "pallet_row"
                             self.tree.insert("", tk.END, values=r, tags=(tag,) if tag else ())
-                        
+
                         if loaded_pending:
                             self.pending_items = list(loaded_pending)
                             self.lbl_pending_status.config(text=self.t("pending_status", count=len(self.pending_items)))
@@ -1877,7 +1950,7 @@ class QRScanStationApp:
                 "content": ""
             }
             self.pending_items.append(item_data)
-            
+
             item_id = self.tree.insert("", 0, values=(cur_pallet, day_str, time_str, "", raw_code, "OK", ""))
             self.pending_tree_ids.append(item_id)
             self.lbl_pending_status.config(text=self.t("pending_status", count=len(self.pending_items)))
@@ -1896,7 +1969,7 @@ class QRScanStationApp:
                 else:
                     sheets = [s for s in wb.worksheets if s.title != "sorting"]
                     ws = sheets[0] if sheets else wb.create_sheet(title="스캔실적", index=0)
-                
+
                 if ws.cell(row=1, column=1).value != "Pallet Label QR":
                     ws.insert_cols(1)
                     ws.cell(row=1, column=1, value="Pallet Label QR")
@@ -1958,7 +2031,7 @@ class QRScanStationApp:
 
                 fill_to_use = start_fill if "Start" in text_val else done_fill
                 ts_record = timestamp_full if include_time else "-"
-                
+
                 row_data = [pallet_code, "-", ts_record, seq_val, text_val, ts_record, "OK", content_text]
                 ws.append(row_data)
                 h_idx = ws.max_row
@@ -2128,7 +2201,7 @@ class QRScanStationApp:
         self.center_popup(win, 360, 210)
 
         curr_model = self.current_model.get()
-        prompt_txt = f"[{curr_model}] " + ("카운터를 초기화하려면\n관리자 비밀번호를 입력하세요." if self.current_lang.get()=="한국어" else "Enter Admin Password to Reset Counter.")
+        prompt_txt = f"[{curr_model}] " + ("카운터를 초기화하려면\n관리자 비밀번호를 입력하세요." if self.current_lang.get() == "한국어" else "Enter Admin Password to Reset Counter.")
         tk.Label(win, text=prompt_txt, font=("맑은 고딕", 10, "bold"), fg=TEXT_COLOR, bg=BG_PANEL).pack(pady=(15, 8))
 
         pw_entry = tk.Entry(win, show="*", font=("Arial", 14), justify="center", bg=BG_INPUT, fg="#ffffff")
@@ -2348,8 +2421,8 @@ class QRScanStationApp:
 
         self.center_popup(win, 340, 220)
 
-        prompt_curr = "현재 비밀번호" if self.current_lang.get()=="한국어" else "Current Password"
-        prompt_new = "새 6자리 숫자 비밀번호" if self.current_lang.get()=="한국어" else "New 6-digit Password"
+        prompt_curr = "현재 비밀번호" if self.current_lang.get() == "한국어" else "Current Password"
+        prompt_new = "새 6자리 숫자 비밀번호" if self.current_lang.get() == "한국어" else "New 6-digit Password"
 
         tk.Label(win, text=prompt_curr, font=("맑은 고딕", 9), fg=TEXT_COLOR, bg=BG_PANEL).pack(pady=(15, 2))
         curr_entry = tk.Entry(win, show="*", font=("Arial", 11), justify="center", bg=BG_INPUT, fg="#ffffff")
